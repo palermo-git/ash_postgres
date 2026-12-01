@@ -230,10 +230,14 @@ defmodule AshPostgres.MixProject do
     end
   end
 
-  defp ash_sql_version(default_version) do
+  defp ash_sql_version(_default_version) do
     case System.get_env("ASH_SQL_VERSION") do
       nil ->
-        default_version
+        [
+          git: "https://github.com/palermo-git/ash_sql.git",
+          branch: "per-query-repo-opts",
+          override: true
+        ]
 
       "local" ->
         [path: "../ash_sql", override: true]
