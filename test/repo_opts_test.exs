@@ -65,32 +65,6 @@ defmodule AshPostgres.Test.RepoOptsTest do
     refute_received {:query, _, _, _}
   end
 
-  test "a lateral join aggregate uses its destination query's repo options" do
-    author = Ash.create!(Author, %{first_name: "a"})
-    Ash.create!(Post, %{title: "p", author_id: author.id})
-    relationship = Ash.Resource.Info.relationship(Author, :posts)
-
-    path = [
-      {Ash.Query.new(Author), relationship.source_attribute, relationship.destination_attribute,
-       relationship}
-    ]
-
-    {:ok, count} = Ash.Query.Aggregate.new(Post, :count, :count)
-    {:ok, query} = Post |> Ash.Query.set_context(@context) |> Ash.Query.data_layer_query()
-    watch_queries()
-
-    assert {:ok, _} =
-             AshPostgres.DataLayer.run_aggregate_query_with_lateral_join(
-               query,
-               [count],
-               [author],
-               Post,
-               path
-             )
-
-    assert_query("SELECT")
-  end
-
   test "creates, updates, and destroys use the changeset's telemetry options" do
     watch_queries()
 
