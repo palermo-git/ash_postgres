@@ -882,7 +882,6 @@ defmodule AshPostgres.DataLayer do
 
   @impl true
   def set_context(resource, data_layer_query, context) do
-    ensure_repo_opts_supported!(context)
     AshSql.Query.set_context(resource, data_layer_query, AshPostgres.SqlImplementation, context)
   end
 
@@ -957,9 +956,17 @@ defmodule AshPostgres.DataLayer do
     else
       repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, query)
 
-      opts = repo_opts(repo, repo_timeout(query), nil, resource, query_context(query))
+      opts =
+        AshSql.repo_opts(
+          repo,
+          AshPostgres.SqlImplementation,
+          repo_timeout(query),
+          nil,
+          resource,
+          query_context(query)
+        )
 
-      with_savepoint(repo, query, opts, fn ->
+      with_savepoint(repo, query, fn ->
         repo.all(query, opts)
         |> AshSql.Query.remap_mapped_fields(query)
         |> then(fn results ->
@@ -991,25 +998,6 @@ defmodule AshPostgres.DataLayer do
 
   defp repo_timeout(_), do: nil
 
-  if Code.ensure_loaded?(AshSql) and function_exported?(AshSql, :repo_opts, 6) do
-    defp repo_opts(repo, timeout, tenant, resource, context) do
-      AshSql.repo_opts(repo, AshPostgres.SqlImplementation, timeout, tenant, resource, context)
-    end
-
-    defp ensure_repo_opts_supported!(_context), do: :ok
-  else
-    defp repo_opts(repo, timeout, tenant, resource, context) do
-      ensure_repo_opts_supported!(context)
-      AshSql.repo_opts(repo, AshPostgres.SqlImplementation, timeout, tenant, resource)
-    end
-
-    defp ensure_repo_opts_supported!(context) do
-      if Access.fetch(context[:data_layer], :repo_opts) != :error do
-        raise ArgumentError, "context.data_layer.repo_opts requires an updated version of AshSql"
-      end
-    end
-  end
-
   defp query_context(query), do: query.__ash_bindings__.context
 
   defp repo_opts_context(context, fallback) do
@@ -1018,10 +1006,6 @@ defmodule AshPostgres.DataLayer do
       {:ok, _} -> context
     end
   end
-
-  @query_observability_keys [:log, :telemetry_event, :telemetry_options]
-
-  defp query_observability_opts(opts), do: Keyword.take(opts, @query_observability_keys)
 
   @impl true
   def functions(resource) do
@@ -1202,7 +1186,14 @@ defmodule AshPostgres.DataLayer do
 
                   repo.one(
                     query,
-                    repo_opts(repo, repo_timeout(query), nil, source_resource, context)
+                    AshSql.repo_opts(
+                      repo,
+                      AshPostgres.SqlImplementation,
+                      repo_timeout(query),
+                      nil,
+                      source_resource,
+                      context
+                    )
                   )
               end
 
@@ -1259,8 +1250,9 @@ defmodule AshPostgres.DataLayer do
         results =
           repo.all(
             lateral_join_query,
-            repo_opts(
+            AshSql.repo_opts(
               repo,
+              AshPostgres.SqlImplementation,
               repo_timeout(lateral_join_query),
               nil,
               source_resource,
@@ -1989,8 +1981,9 @@ defmodule AshPostgres.DataLayer do
       {:ok, query} ->
         try do
           repo_opts =
-            repo_opts(
+            AshSql.repo_opts(
               repo,
+              AshPostgres.SqlImplementation,
               changeset.timeout,
               changeset.tenant,
               changeset.resource,
@@ -2043,7 +2036,7 @@ defmodule AshPostgres.DataLayer do
                 end
 
               {_, results} =
-                with_savepoint(repo, query, repo_opts, fn ->
+                with_savepoint(repo, query, fn ->
                   if Ash.Resource.Info.temporal?(resource) do
                     AshPostgres.Temporal.update_all(
                       repo,
@@ -2051,7 +2044,7 @@ defmodule AshPostgres.DataLayer do
                       resource,
                       temporal_portion(query, changeset),
                       repo_opts[:prefix],
-                      query_observability_opts(repo_opts)
+                      Keyword.drop(repo_opts, [:prefix, :timeout])
                     )
                   else
                     repo.update_all(
@@ -2553,8 +2546,9 @@ defmodule AshPostgres.DataLayer do
       {:ok, query} ->
         try do
           repo_opts =
-            repo_opts(
+            AshSql.repo_opts(
               repo,
+              AshPostgres.SqlImplementation,
               changeset.timeout,
               changeset.tenant,
               changeset.resource,
@@ -2586,7 +2580,7 @@ defmodule AshPostgres.DataLayer do
           # query = Ecto.Query.exclude(query, :distinct)
 
           {_, results} =
-            with_savepoint(repo, query, repo_opts, fn ->
+            with_savepoint(repo, query, fn ->
               if Ash.Resource.Info.temporal?(resource) do
                 AshPostgres.Temporal.delete_all(
                   repo,
@@ -2594,7 +2588,7 @@ defmodule AshPostgres.DataLayer do
                   resource,
                   temporal_portion(query, changeset),
                   repo_opts[:prefix],
-                  query_observability_opts(repo_opts)
+                  Keyword.drop(repo_opts, [:prefix, :timeout])
                 )
               else
                 repo.delete_all(
@@ -2662,17 +2656,17 @@ defmodule AshPostgres.DataLayer do
       repo =
         AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, ash_query)
 
-      opts = query_observability_opts(repo_opts(repo, nil, nil, resource, context))
+      opts =
+        repo
+        |> AshSql.repo_opts(AshPostgres.SqlImplementation, nil, nil, resource, context)
+        |> Keyword.delete(:prefix)
 
-      with_savepoint(repo, query, opts, fn ->
-        results =
-          query
-          |> repo.one(opts)
-          |> Enum.sort_by(&elem(&1, 0))
-          |> Enum.map(&elem(&1, 1))
-          |> Enum.reverse()
-
-        {:ok, results}
+      with_savepoint(repo, query, fn ->
+        {:ok,
+         repo.one(query, opts)
+         |> Enum.sort_by(&elem(&1, 0))
+         |> Enum.map(&elem(&1, 1))
+         |> Enum.reverse()}
       end)
     rescue
       e ->
@@ -2690,7 +2684,15 @@ defmodule AshPostgres.DataLayer do
       keys = options[:upsert_keys] || Ash.Resource.Info.primary_key(resource)
 
       try do
-        opts = repo_opts(repo, nil, options[:tenant], resource, batch_repo_context(changesets))
+        opts =
+          AshSql.repo_opts(
+            repo,
+            AshPostgres.SqlImplementation,
+            nil,
+            options[:tenant],
+            resource,
+            batch_repo_context(changesets)
+          )
 
         AshPostgres.Temporal.upsert_all(
           repo,
@@ -2699,7 +2701,7 @@ defmodule AshPostgres.DataLayer do
           keys,
           options[:upsert_fields],
           opts[:prefix],
-          query_observability_opts(opts)
+          Keyword.delete(opts, :prefix)
         )
       rescue
         e ->
@@ -2722,7 +2724,17 @@ defmodule AshPostgres.DataLayer do
 
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, Enum.at(changesets, 0))
 
-    opts = repo_opts(repo, nil, options[:tenant], resource, batch_repo_context(changesets))
+    opts =
+      AshSql.repo_opts(
+        repo,
+        AshPostgres.SqlImplementation,
+        nil,
+        options[:tenant],
+        resource,
+        batch_repo_context(changesets)
+      )
+
+    query_opts = Keyword.delete(opts, :prefix)
 
     opts =
       if options.return_records? do
@@ -2866,7 +2878,7 @@ defmodule AshPostgres.DataLayer do
 
       result =
         if options[:upsert?] do
-          with_savepoint(repo, opts[:on_conflict], opts, fn ->
+          with_savepoint(repo, opts[:on_conflict], fn ->
             AshPostgres.Upsert.insert_all(repo,
               resource: resource,
               table: source_table(source, resource),
@@ -2875,7 +2887,7 @@ defmodule AshPostgres.DataLayer do
               on_conflict: opts[:on_conflict],
               conflict_target: opts[:conflict_target],
               returning: opts[:returning],
-              query_opts: Keyword.take(opts, [:timeout | @query_observability_keys])
+              query_opts: query_opts
             )
           end)
         else
@@ -2965,7 +2977,7 @@ defmodule AshPostgres.DataLayer do
 
         {_, results} ->
           if options[:single?] do
-            Enum.each(results, &maybe_create_tenant!(resource, &1, opts))
+            Enum.each(results, &maybe_create_tenant!(resource, &1))
 
             {:ok, results}
           else
@@ -2985,7 +2997,7 @@ defmodule AshPostgres.DataLayer do
 
                   if result_for_changeset do
                     if !opts[:upsert?] do
-                      maybe_create_tenant!(resource, result_for_changeset, opts)
+                      maybe_create_tenant!(resource, result_for_changeset)
                     end
 
                     # Compatibility fallback
@@ -3002,7 +3014,7 @@ defmodule AshPostgres.DataLayer do
                 |> Enum.zip(changesets)
                 |> Enum.map(fn {result, changeset} ->
                   if !opts[:upsert?] do
-                    maybe_create_tenant!(resource, result, opts)
+                    maybe_create_tenant!(resource, result)
                   end
 
                   # Compatibility fallback
@@ -3087,7 +3099,18 @@ defmodule AshPostgres.DataLayer do
     changesets = Enum.to_list(changesets)
     changeset = Enum.at(changesets, 0)
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, changeset)
-    opts = repo_opts(repo, nil, options[:tenant], resource, batch_repo_context(changesets))
+
+    opts =
+      AshSql.repo_opts(
+        repo,
+        AshPostgres.SqlImplementation,
+        nil,
+        options[:tenant],
+        resource,
+        batch_repo_context(changesets)
+      )
+
+    query_opts = Keyword.delete(opts, :prefix)
 
     opts =
       if options[:return_records?] do
@@ -3155,7 +3178,7 @@ defmodule AshPostgres.DataLayer do
         combine_expression_accumulators(set_query, [when_matched_condition_query, on_query])
 
       result =
-        with_savepoint(repo, savepoint_query, opts, fn ->
+        with_savepoint(repo, savepoint_query, fn ->
           AshPostgres.Merge.merge_all(repo,
             resource: resource,
             table: table,
@@ -3169,7 +3192,7 @@ defmodule AshPostgres.DataLayer do
             on_not_matched: :do_nothing,
             returning: opts[:returning],
             report_action?: true,
-            query_opts: query_observability_opts(opts)
+            query_opts: query_opts
           )
         end)
 
@@ -3271,14 +3294,12 @@ defmodule AshPostgres.DataLayer do
              expression_accumulator: %AshSql.Expr.ExprInfo{has_error?: true}
            }
          },
-         opts,
          fun
        ) do
     if repo.in_transaction?() do
-      opts = query_observability_opts(opts)
       savepoint_id = "a" <> (Ash.UUID.generate() |> String.replace("-", "_"))
 
-      repo.query!("SAVEPOINT #{savepoint_id}", [], opts)
+      repo.query!("SAVEPOINT #{savepoint_id}")
 
       result =
         try do
@@ -3293,7 +3314,7 @@ defmodule AshPostgres.DataLayer do
                   severity: "ERROR"
                 }
               } ->
-                repo.query!("ROLLBACK TO #{savepoint_id}", [], opts)
+                repo.query!("ROLLBACK TO #{savepoint_id}")
                 # This kind of exception won't trigger
                 # a rollback
                 {:exception, e, __STACKTRACE__}
@@ -3308,7 +3329,7 @@ defmodule AshPostgres.DataLayer do
           reraise e, stacktrace
 
         {:ok, result} ->
-          repo.query!("RELEASE #{savepoint_id}", [], opts)
+          repo.query!("RELEASE #{savepoint_id}")
           result
       end
     else
@@ -3316,7 +3337,7 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  defp with_savepoint(_repo, _acc, _opts, fun) do
+  defp with_savepoint(_repo, _acc, fun) do
     fun.()
   end
 
@@ -3575,14 +3596,13 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  defp maybe_create_tenant!(resource, result, opts) do
+  defp maybe_create_tenant!(resource, result) do
     if AshPostgres.DataLayer.Info.manage_tenant_create?(resource) do
       tenant_name = tenant_name(resource, result)
 
       AshPostgres.MultiTenancy.create_tenant!(
         tenant_name,
-        AshPostgres.DataLayer.Info.repo(resource, :read),
-        query_observability_opts(opts)
+        AshPostgres.DataLayer.Info.repo(resource, :read)
       )
     else
       :ok
@@ -3602,14 +3622,10 @@ defmodule AshPostgres.DataLayer do
 
         new_tenant_name = tenant_name(resource, result)
 
-        repo = AshPostgres.DataLayer.Info.repo(resource, :read)
-        opts = repo_opts(repo, nil, nil, resource, changeset.context)
-
         AshPostgres.MultiTenancy.rename_tenant(
-          repo,
+          AshPostgres.DataLayer.Info.repo(resource, :read),
           old_tenant_name,
-          new_tenant_name,
-          query_observability_opts(opts)
+          new_tenant_name
         )
       end
     end
@@ -4914,17 +4930,18 @@ defmodule AshPostgres.DataLayer do
         {:ok, query} ->
           try do
             repo_opts =
-              repo_opts(
+              AshSql.repo_opts(
                 repo,
+                AshPostgres.SqlImplementation,
                 changeset.timeout,
                 changeset.tenant,
                 changeset.resource,
-                repo_opts_context(changeset.context, query_context(query))
+                changeset.context
               )
 
             query = Ecto.Query.exclude(query, :select)
 
-            with_savepoint(repo, query, repo_opts, fn ->
+            with_savepoint(repo, query, fn ->
               if Ash.Resource.Info.temporal?(resource) do
                 # An instant ends the version valid at it; a range reaches every version it overlaps.
                 portion = temporal_portion(query, changeset)
@@ -4945,7 +4962,7 @@ defmodule AshPostgres.DataLayer do
                   resource,
                   portion,
                   repo_opts[:prefix],
-                  query_observability_opts(repo_opts)
+                  Keyword.drop(repo_opts, [:prefix, :timeout])
                 )
               else
                 repo.delete_all(

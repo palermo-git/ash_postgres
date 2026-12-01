@@ -131,4 +131,5 @@ The value must be a keyword list of supported options. An unsupported key raises
 an error. Set the tenant and timeout through Ash's existing options. For a mutation
 built from a query and a changeset, the changeset's repo options take precedence.
 When several changesets share a SQL statement, they must use the same repo options.
-Transaction boundaries and migration statements use the repo's own configuration.
+Transaction commands, tenant provisioning, and migrations use the repo's own
+configuration.
