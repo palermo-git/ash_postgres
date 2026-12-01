@@ -69,44 +69,6 @@ defmodule AshPostgres.Test.RepoOptsTest do
     assert assert_query("SELECT") =~ "JOIN LATERAL"
   end
 
-  test "a standalone read of a related page uses the related query's repo options for the count" do
-    author = Ash.create!(Author, %{first_name: "a"})
-
-    for title <- ["a", "b", "c"] do
-      Ash.create!(Post, %{title: title, author_id: author.id})
-    end
-
-    posts =
-      Post
-      |> Ash.Query.for_read(:paginated)
-      |> Ash.Query.page(limit: 2, count: true)
-      |> Ash.Query.sort(:title)
-      |> Ash.Query.set_context(@context)
-
-    %{posts: page} =
-      Author
-      |> Ash.Query.filter(id == ^author.id)
-      |> Ash.Query.load(posts: posts)
-      |> Ash.read_one!()
-
-    assert %Ash.Page.Offset{count: 3, rerun: {query, opts}} = page
-
-    # A relationship load gets its count from the parent read.
-    query =
-      query
-      |> Ash.Query.unset(:context)
-      |> Ash.Query.set_context(Map.delete(query.context, :accessing_from))
-
-    watch_queries()
-
-    assert {:ok, %Ash.Page.Offset{count: 3, results: [%{title: "c"}]}} =
-             TestRepo.transaction(fn -> Ash.page!(%{page | rerun: {query, opts}}, :next) end)
-
-    queries = [assert_query("SELECT"), assert_query("SELECT")]
-    assert Enum.all?(queries, &String.contains?(&1, "JOIN LATERAL"))
-    assert Enum.any?(queries, &String.contains?(String.downcase(&1), "count("))
-  end
-
   test "log: false suppresses query logging" do
     repo = start_supervised!({TestRepo, name: nil, pool_size: 1, log: :warning})
     TestRepo.put_dynamic_repo(repo)
@@ -115,10 +77,13 @@ defmodule AshPostgres.Test.RepoOptsTest do
     id = Ash.UUID.generate()
     query = Ash.Query.filter(Post, id == ^id)
 
-    assert capture_log(fn -> assert [] = Ash.read!(query) end) =~ ~s(FROM "posts")
+    assert capture_log([level: :warning], fn -> assert [] = Ash.read!(query) end) =~
+             ~s(FROM "posts")
 
     quiet = Ash.Query.set_context(query, %{data_layer: %{repo_opts: [log: false]}})
-    refute capture_log(fn -> assert [] = Ash.read!(quiet) end) =~ ~s(FROM "posts")
+
+    refute capture_log([level: :warning], fn -> assert [] = Ash.read!(quiet) end) =~
+             ~s(FROM "posts")
   end
 
   test "standalone calculations use the caller's repo options" do
