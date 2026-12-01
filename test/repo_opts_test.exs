@@ -5,6 +5,8 @@
 defmodule AshPostgres.Test.RepoOptsTest do
   use AshPostgres.RepoCase, async: true
 
+  import ExUnit.CaptureLog
+
   alias AshPostgres.Test.Author
   alias AshPostgres.Test.Post
   alias AshPostgres.Test.Temporal.Member
@@ -39,30 +41,93 @@ defmodule AshPostgres.Test.RepoOptsTest do
     assert_query("SELECT")
   end
 
-  test "a related load uses its own query's repo options, not the parent's" do
-    author = Ash.create!(Author, %{first_name: "a"})
-    Ash.create!(Post, %{title: "p", author_id: author.id})
-    authors = Ash.Query.filter(Author, id == ^author.id)
-    # A limited load runs as its own lateral join read.
-    posts = Ash.Query.limit(Post, 1)
+  test "a lateral load uses the related query's repo options" do
+    first = Ash.create!(Author, %{first_name: "a"})
+    second = Ash.create!(Author, %{first_name: "b"})
+    Ash.create!(Post, %{title: "a", author_id: first.id})
+    Ash.create!(Post, %{title: "b", author_id: first.id})
+    Ash.create!(Post, %{title: "c", author_id: second.id})
+    author_ids = [first.id, second.id]
+    authors = Author |> Ash.Query.filter(id in ^author_ids) |> Ash.Query.sort(:first_name)
+    posts = Post |> Ash.Query.sort(:title) |> Ash.Query.limit(1)
+
     watch_queries()
 
-    assert [_] =
+    assert [%{posts: [%{title: "a"}]}, %{posts: [%{title: "c"}]}] =
              authors
              |> Ash.Query.set_context(@context)
              |> Ash.Query.load(posts: posts)
              |> Ash.read!()
 
-    assert_received {:query, @default_event, "SELECT" <> _, _}
+    assert_received {:query, @default_event, sql, _}
+    assert sql =~ "JOIN LATERAL"
     refute_received {:query, @custom_event, _, _}
 
-    assert [%{posts: [_]}] =
-             authors
-             |> Ash.Query.load(posts: Ash.Query.set_context(posts, @context))
-             |> Ash.read!()
+    assert [%{posts: [%{title: "a"}]}, %{posts: [%{title: "c"}]}] =
+             Ash.read!(Ash.Query.load(authors, posts: Ash.Query.set_context(posts, @context)))
 
-    assert_query("SELECT")
-    refute_received {:query, _, _, _}
+    assert assert_query("SELECT") =~ "JOIN LATERAL"
+  end
+
+  test "a standalone read of a related page uses the related query's repo options for the count" do
+    author = Ash.create!(Author, %{first_name: "a"})
+
+    for title <- ["a", "b", "c"] do
+      Ash.create!(Post, %{title: title, author_id: author.id})
+    end
+
+    posts =
+      Post
+      |> Ash.Query.for_read(:paginated)
+      |> Ash.Query.page(limit: 2, count: true)
+      |> Ash.Query.sort(:title)
+      |> Ash.Query.set_context(@context)
+
+    %{posts: page} =
+      Author
+      |> Ash.Query.filter(id == ^author.id)
+      |> Ash.Query.load(posts: posts)
+      |> Ash.read_one!()
+
+    assert %Ash.Page.Offset{count: 3, rerun: {query, opts}} = page
+
+    # A relationship load gets its count from the parent read.
+    query =
+      query
+      |> Ash.Query.unset(:context)
+      |> Ash.Query.set_context(Map.delete(query.context, :accessing_from))
+
+    watch_queries()
+
+    assert {:ok, %Ash.Page.Offset{count: 3, results: [%{title: "c"}]}} =
+             TestRepo.transaction(fn -> Ash.page!(%{page | rerun: {query, opts}}, :next) end)
+
+    queries = [assert_query("SELECT"), assert_query("SELECT")]
+    assert Enum.all?(queries, &String.contains?(&1, "JOIN LATERAL"))
+    assert Enum.any?(queries, &String.contains?(String.downcase(&1), "count("))
+  end
+
+  test "log: false suppresses query logging" do
+    repo = start_supervised!({TestRepo, name: nil, pool_size: 1, log: :warning})
+    TestRepo.put_dynamic_repo(repo)
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(repo)
+
+    id = Ash.UUID.generate()
+    query = Ash.Query.filter(Post, id == ^id)
+
+    assert capture_log(fn -> assert [] = Ash.read!(query) end) =~ ~s(FROM "posts")
+
+    quiet = Ash.Query.set_context(query, %{data_layer: %{repo_opts: [log: false]}})
+    refute capture_log(fn -> assert [] = Ash.read!(quiet) end) =~ ~s(FROM "posts")
+  end
+
+  test "standalone calculations use the caller's repo options" do
+    watch_queries(@default_event, nil)
+
+    assert Ash.calculate!(Post, :start_of_day, data_layer?: true, context: @context) ==
+             Ash.Expr.eval!(Ash.Expr.expr(start_of_day(now(), "EST")))
+
+    assert assert_query("SELECT") =~ "(VALUES(1))"
   end
 
   test "creates, updates, and destroys use the changeset's telemetry options" do
@@ -131,7 +196,7 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
   test "atomic bulk updates and destroys use repo options from both inputs" do
     post = Ash.create!(Post, %{title: "before"})
-    query = post_query(post)
+    query = post |> post_query() |> Ash.Query.for_read(:read)
     suppressed = %{data_layer: %{repo_opts: [telemetry_event: nil]}}
     watch_queries()
 
@@ -157,6 +222,60 @@ defmodule AshPostgres.Test.RepoOptsTest do
              )
 
     assert_query("DELETE")
+  end
+
+  test "atomic writes keep query repo options that the changeset does not set" do
+    post = Ash.create!(Post, %{title: "before"})
+    suppressed = %{data_layer: %{repo_opts: [telemetry_event: nil]}}
+    context = %{data_layer: %{repo_opts: [telemetry_options: @metadata]}}
+    watch_queries()
+
+    assert %Ash.BulkResult{status: :success, records: [%{title: "after"}]} =
+             post
+             |> post_query()
+             |> Ash.Query.for_read(:read)
+             |> Ash.Query.set_context(suppressed)
+             |> Ash.bulk_update(:update, %{title: "after"},
+               context: context,
+               strategy: :atomic,
+               return_records?: true
+             )
+
+    refute_received {:query, _, _, _}
+  end
+
+  for strategy <- [:stream, :atomic_batches] do
+    test "bulk writes with #{strategy} use repo options from the action context" do
+      ids =
+        for title <- ["a", "b"] do
+          Ash.create!(Post, %{title: title}).id
+        end
+
+      query = Ash.Query.filter(Post, id in ^ids)
+      write_count = unquote(if strategy == :stream, do: 2, else: 1)
+
+      opts = [
+        context: @context,
+        strategy: unquote(strategy),
+        allow_stream_with: :offset,
+        return_records?: true,
+        return_errors?: true
+      ]
+
+      watch_queries()
+
+      assert %Ash.BulkResult{status: :success, records: [%{title: "after"}, %{title: "after"}]} =
+               Ash.bulk_update(query, :update, %{title: "after"}, opts)
+
+      for _ <- 1..write_count, do: assert_query("UPDATE")
+      refute_received {:query, @custom_event, "UPDATE" <> _, _}
+
+      assert %Ash.BulkResult{status: :success, records: [_, _]} =
+               Ash.bulk_destroy(query, :destroy, %{}, opts)
+
+      for _ <- 1..write_count, do: assert_query("DELETE")
+      refute_received {:query, @custom_event, "DELETE" <> _, _}
+    end
   end
 
   @tag :postgres_17
@@ -262,34 +381,49 @@ defmodule AshPostgres.Test.RepoOptsTest do
   end
 
   test "changesets with different repo options cannot share one statement" do
-    first = Ash.Changeset.for_create(Post, :create, %{title: "first"}, context: @context)
-    second = Ash.Changeset.for_create(Post, :create, %{title: "second"})
     watch_queries()
 
-    assert {:error, error} =
-             AshPostgres.DataLayer.bulk_create(Post, [first, second], %{return_records?: true})
+    assert %Ash.BulkResult{status: :error, errors: errors} =
+             Ash.bulk_create([%{title: "first"}, %{title: "second"}], Post, :create,
+               return_errors?: true,
+               transform_changeset: fn changeset ->
+                 if Ash.Changeset.get_attribute(changeset, :title) == "first" do
+                   Ash.Changeset.set_context(changeset, @context)
+                 else
+                   changeset
+                 end
+               end
+             )
 
-    assert Exception.message(error) =~ "must use the same context.data_layer.repo_opts"
+    assert %Ash.Error.Invalid{errors: [%Ash.Error.Changes.InvalidChanges{message: message}]} =
+             Ash.Error.to_error_class(errors)
+
+    assert message =~ "must use the same context.data_layer.repo_opts"
     refute_received {:query, _, _, _}
   end
 
-  test "changesets whose repo options differ only in key order share one statement" do
-    first =
-      Ash.Changeset.for_create(Post, :create, %{title: "first"},
-        context: %{data_layer: %{repo_opts: [log: false, telemetry_event: @custom_event]}}
-      )
-
-    second =
-      Ash.Changeset.for_create(Post, :create, %{title: "second"},
-        context: %{data_layer: %{repo_opts: [telemetry_event: @custom_event, log: false]}}
-      )
-
+  test "key order and repeated keys do not split a batch" do
     watch_queries()
 
-    assert {:ok, [_, _]} =
-             AshPostgres.DataLayer.bulk_create(Post, [first, second], %{return_records?: true})
+    assert %Ash.BulkResult{status: :success, records: [_, _]} =
+             Ash.bulk_create([%{title: "first"}, %{title: "second"}], Post, :create,
+               return_records?: true,
+               transform_changeset: fn changeset ->
+                 opts =
+                   case Ash.Changeset.get_attribute(changeset, :title) do
+                     "first" ->
+                       [log: false, telemetry_event: @custom_event]
+
+                     "second" ->
+                       [telemetry_event: @custom_event, log: false, telemetry_event: nil]
+                   end
+
+                 Ash.Changeset.set_context(changeset, %{data_layer: %{repo_opts: opts}})
+               end
+             )
 
     assert_received {:query, @custom_event, "INSERT" <> _, _}
+    refute_received {:query, _, _, _}
   end
 
   defp post_query(post), do: Ash.Query.filter(Post, id == ^post.id)
@@ -327,5 +461,7 @@ defmodule AshPostgres.Test.RepoOptsTest do
     after
       0 -> :ok
     end
+
+    query
   end
 end

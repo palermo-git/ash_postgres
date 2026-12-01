@@ -6,59 +6,74 @@ SPDX-License-Identifier: MIT
 
 # Per-Query Repo Options
 
-Set `context.data_layer.repo_opts` on a query or changeset to pass options to
-the Ecto repo calls AshPostgres makes for it. The supported options are the
-[Ecto shared options](https://hexdocs.pm/ecto/Ecto.Repo.html#module-shared-options)
-that control observability:
-
-- `:telemetry_event` sets the query event name. Pass a list of atoms for a
-  custom event, or `nil` or `false` to emit no event.
-- `:telemetry_options` is passed to telemetry handlers as the event's
-  `:options` metadata.
-- `:log` sets the log level for the query, or `false` to disable logging.
+Set `context.data_layer.repo_opts` on a query or changeset to control how
+Ecto reports its SQL. For example, to label a query and pass metadata to its
+telemetry handlers:
 
 ```elixir
 MyApp.Accounts.User
 |> Ash.Query.set_context(%{
-  data_layer: %{repo_opts: [telemetry_event: [:my_app, :sensitive, :query], log: false]}
+  data_layer: %{
+    repo_opts: [
+      telemetry_event: [:my_app, :accounts, :query],
+      telemetry_options: [operation: :list_users]
+    ]
+  }
 })
 |> Ash.read!()
 ```
 
-Set them for every call to an action with the built-in `set_context`
-preparation or change:
+`:telemetry_event` takes a non-empty list of atoms. Use `nil` or `false` to
+turn off the event. `:telemetry_options` becomes the event's `:options`
+metadata. `:log` sets the query's log level, and `log: false` turns off
+query logging. Pass the same context to `Ash.calculate/3` for a standalone
+SQL calculation.
+
+To turn off both telemetry and query logging for an action, use the
+`set_context` preparation on a read action or the `set_context` change on
+a write action:
 
 ```elixir
 read :read_sensitive do
-  prepare set_context(%{data_layer: %{repo_opts: [log: false]}})
-end
-
-update :update_sensitive do
-  change set_context(%{data_layer: %{repo_opts: [log: false]}})
+  prepare set_context(%{data_layer: %{repo_opts: [telemetry_event: nil, log: false]}})
 end
 ```
 
-Pass them to one call through the `:context` option, for example
-`Ash.bulk_create(inputs, MyApp.Accounts.User, :create, context: %{data_layer: %{repo_opts: [log: false]}})`.
+Use `repo_opts: nil` to supply no options. AshSql validates the keyword
+list with `Spark.Options`. Invalid options come back as an Ash error
+before the statement that would use them runs. The error message can
+include the rejected value.
 
-## Rules
+## Loading related records
 
-- The value must be a keyword list of the options above. AshSql validates it
-  with `Spark.Options`, so anything else is a `Spark.Options.ValidationError`,
-  raised before the statement that would use the options runs. Earlier
-  statements still run: a parent read completes before an invalid option on
-  its related load is rejected.
-- The tenant and the timeout come from Ash's own options, never from
-  `repo_opts`.
-- An update or destroy built from a query and a changeset uses the
-  changeset's options when it has them, and the query's otherwise.
-- A bulk action runs each batch as one statement, so every changeset in a
-  batch must use the same options, in any order; a batch that mixes them is
-  an error.
-- A related load that runs its own query uses that query's options. To set
-  them, use the destination action's preparation or the load's query; the
-  parent query's options do not carry over. A count that Ash computes inside
-  the parent's statement, such as a paginated load's count, runs with the
-  parent's options.
-- Transaction commands, tenant provisioning and migrations use the repo's own
-  configuration.
+A related load that runs its own query uses that query's options. Set them
+on the query passed to the load or configure them on the relationship:
+
+```elixir
+has_many :posts, MyApp.Post,
+  destination_attribute: :author_id,
+  relationship_context: %{data_layer: %{repo_opts: [log: false]}}
+```
+
+SQL that runs as part of the parent query, such as the count for the
+initial page of a related load, uses the parent's options.
+
+## Bulk writes
+
+Pass the options for bulk updates and destroys in the bulk action's
+`context:`:
+
+```elixir
+Ash.bulk_update(query, :publish, %{},
+  context: %{data_layer: %{repo_opts: [telemetry_event: [:my_app, :publish, :query]]}}
+)
+```
+
+When a write uses both a query and a changeset, the changeset overrides
+the query's options one key at a time. Every changeset written in one
+statement must resolve to the same options. A temporal upsert call uses
+one set for its shared catalog read and all its writes.
+
+Tenant and timeout options come from Ash. Temporal writes use the repo's
+own timeout. Transactions, tenant provisioning, and migrations use the
+repo configuration.

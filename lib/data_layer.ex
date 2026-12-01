@@ -1000,11 +1000,25 @@ defmodule AshPostgres.DataLayer do
 
   defp query_context(query), do: query.__ash_bindings__.context
 
-  # The changeset's repo options take precedence over those of the query it runs through.
   defp mutation_context(changeset, query) do
-    case changeset.context[:data_layer][:repo_opts] do
-      nil -> query_context(query)
-      _ -> changeset.context
+    query_context = query_context(query)
+
+    case {query_context[:data_layer][:repo_opts], changeset.context[:data_layer][:repo_opts]} do
+      {_, nil} ->
+        query_context
+
+      {nil, _} ->
+        changeset.context
+
+      {query_opts, changeset_opts} ->
+        repo_opts =
+          cond do
+            !Keyword.keyword?(query_opts) -> query_opts
+            !Keyword.keyword?(changeset_opts) -> changeset_opts
+            true -> Keyword.merge(query_opts, changeset_opts)
+          end
+
+        %{data_layer: %{repo_opts: repo_opts}}
     end
   end
 
@@ -2660,9 +2674,17 @@ defmodule AshPostgres.DataLayer do
       repo =
         AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, ash_query)
 
+      source_context = get_in(context, [:calculation_context, Access.key(:source_context)])
+
+      opts =
+        AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, nil, resource, source_context)
+
       with_savepoint(repo, query, fn ->
         {:ok,
-         repo.one(query) |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.reverse()}
+         repo.one(query, opts)
+         |> Enum.sort_by(&elem(&1, 0))
+         |> Enum.map(&elem(&1, 1))
+         |> Enum.reverse()}
       end)
     rescue
       e ->
@@ -2712,6 +2734,39 @@ defmodule AshPostgres.DataLayer do
 
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, Enum.at(changesets, 0))
 
+    returning_opts =
+      if options.return_records? do
+        returning =
+          case options[:action_select] do
+            nil -> true
+            [] -> Ash.Resource.Info.primary_key(resource)
+            fields -> fields
+          end
+
+        # Upserts pair each returned row back up with its changeset by the upsert identity's
+        # keys, so those keys have to be read back even when the action's select doesn't ask
+        # for them - otherwise nothing correlates and every record is dropped from the
+        # result while still being written. `Ash.Actions.Helpers.select/2` masks the extra
+        # fields out of the records afterwards, so this doesn't widen what callers observe.
+        # Identity keys that aren't attributes (an identity over a calculation, e.g.
+        # `upper(thing)`) have no column to return and are left out.
+        returning =
+          if options[:upsert?] && is_list(returning) do
+            correlation_keys =
+              resource
+              |> upsert_correlation_keys(options)
+              |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
+
+            Enum.uniq(returning ++ correlation_keys)
+          else
+            returning
+          end
+
+        [returning: returning]
+      else
+        []
+      end
+
     source = resolve_source(resource, Enum.at(changesets, 0))
 
     # Upserts run as `INSERT ... ON CONFLICT DO UPDATE` (see `AshPostgres.Upsert`): the only
@@ -2721,42 +2776,7 @@ defmodule AshPostgres.DataLayer do
     # for upserts even on PostgreSQL 17+.
     try do
       opts =
-        batch_repo_opts(repo, resource, options[:tenant], changesets)
-
-      query_opts = Keyword.delete(opts, :prefix)
-
-      opts =
-        if options.return_records? do
-          returning =
-            case options[:action_select] do
-              nil -> true
-              [] -> Ash.Resource.Info.primary_key(resource)
-              fields -> fields
-            end
-
-          # Upserts pair each returned row back up with its changeset by the upsert identity's
-          # keys, so those keys have to be read back even when the action's select doesn't ask
-          # for them - otherwise nothing correlates and every record is dropped from the
-          # result while still being written. `Ash.Actions.Helpers.select/2` masks the extra
-          # fields out of the records afterwards, so this doesn't widen what callers observe.
-          # Identity keys that aren't attributes (an identity over a calculation, e.g.
-          # `upper(thing)`) have no column to return and are left out.
-          returning =
-            if options[:upsert?] && is_list(returning) do
-              correlation_keys =
-                resource
-                |> upsert_correlation_keys(options)
-                |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
-
-              Enum.uniq(returning ++ correlation_keys)
-            else
-              returning
-            end
-
-          Keyword.put(opts, :returning, returning)
-        else
-          opts
-        end
+        batch_repo_opts(repo, resource, options[:tenant], changesets) ++ returning_opts
 
       opts =
         if options[:upsert?] do
@@ -2868,7 +2888,8 @@ defmodule AshPostgres.DataLayer do
               on_conflict: opts[:on_conflict],
               conflict_target: opts[:conflict_target],
               returning: opts[:returning],
-              query_opts: query_opts
+              query_opts:
+                Keyword.take(opts, [:timeout, :log, :telemetry_options, :telemetry_event])
             )
           end)
         else
@@ -3031,8 +3052,7 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  # A batch runs as one statement, so every changeset in it must resolve to the same repo options.
-  # Ecto reads the first value of a repeated key, so key order and repeats don't count as a difference.
+  # Ecto uses the first value when a key appears more than once.
   defp batch_repo_opts(repo, resource, tenant, changesets) do
     changesets
     |> Enum.map(& &1.context[:data_layer][:repo_opts])
@@ -3042,17 +3062,15 @@ defmodule AshPostgres.DataLayer do
         data_layer: %{repo_opts: repo_opts}
       })
     end)
-    |> Enum.uniq_by(&(&1 |> Enum.uniq_by(fn {key, _} -> key end) |> Enum.sort()))
+    |> Enum.uniq_by(fn opts -> opts |> Enum.uniq_by(&elem(&1, 0)) |> Map.new() end)
     |> case do
-      [] ->
-        AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, tenant, resource)
-
       [opts] ->
         opts
 
       _ ->
-        raise ArgumentError,
-              "all changesets in one statement must use the same context.data_layer.repo_opts"
+        raise Ash.Error.Changes.InvalidChanges,
+          message:
+            "all changesets in one statement must use the same context.data_layer.repo_opts"
     end
   end
 
@@ -3084,6 +3102,15 @@ defmodule AshPostgres.DataLayer do
     changeset = Enum.at(changesets, 0)
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, changeset)
 
+    returning =
+      if options[:return_records?] do
+        case options[:action_select] do
+          nil -> true
+          [] -> Ash.Resource.Info.primary_key(resource)
+          fields -> fields
+        end
+      end
+
     source = resolve_source(resource, changeset)
     pkey = Ash.Resource.Info.primary_key(resource)
     %{atomics: atomics, filter: filter} = changeset
@@ -3093,20 +3120,6 @@ defmodule AshPostgres.DataLayer do
         batch_repo_opts(repo, resource, options[:tenant], changesets)
 
       query_opts = Keyword.delete(opts, :prefix)
-
-      opts =
-        if options[:return_records?] do
-          returning =
-            case options[:action_select] do
-              nil -> true
-              [] -> Ash.Resource.Info.primary_key(resource)
-              fields -> fields
-            end
-
-          Keyword.put(opts, :returning, returning)
-        else
-          opts
-        end
 
       # Each entry carries the primary key (for matching) plus this record's changed attributes.
       entries =
@@ -3167,7 +3180,7 @@ defmodule AshPostgres.DataLayer do
             set_query: set_query,
             when_matched_condition_query: when_matched_condition_query,
             on_not_matched: :do_nothing,
-            returning: opts[:returning],
+            returning: returning,
             report_action?: true,
             query_opts: query_opts
           )
