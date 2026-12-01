@@ -104,3 +104,31 @@ calling `Enum.random/1` each time. Two further points for a real application:
   ```
 
   Never clear it while a query is being built.
+
+## Per-query repo options
+
+Set `context.data_layer.repo_opts` on an Ash query or changeset, or pass it
+through the `:context` option of a bulk action. AshPostgres forwards the following
+options when it executes a statement. See the
+[Ecto shared options](https://hexdocs.pm/ecto/Ecto.Repo.html#module-shared-options).
+
+- `:telemetry_event` sets the SQL query event name. Use a list of atoms for
+  a custom event or `nil` to suppress the event.
+- `:telemetry_options` adds metadata to the event's `:options` field.
+- `:log` sets the query's log level or disables query logging with `false`.
+
+```elixir
+MyApp.MyDomain.MyResource
+|> Ash.Query.set_context(%{
+  data_layer: %{
+    repo_opts: [telemetry_event: [:my_app, :private_queries, :query], log: false]
+  }
+})
+|> Ash.read!()
+```
+
+The value must be a keyword list of supported options. An unsupported key raises
+an error. Set the tenant and timeout through Ash's existing options. For a mutation
+built from a query and a changeset, the changeset's repo options take precedence.
+When several changesets share a SQL statement, they must use the same repo options.
+Transaction boundaries and migration statements use the repo's own configuration.
