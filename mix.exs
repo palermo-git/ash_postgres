@@ -190,7 +190,7 @@ defmodule AshPostgres.MixProject do
     [
       {:ash, ash_version("~> 3.37 and >= 3.37.6")},
       {:spark, "~> 2.3 and >= 2.3.4"},
-      {:ash_sql, git: "https://github.com/palermo-git/ash_sql.git", branch: "repo-opts-from-context", override: true},
+      {:ash_sql, ash_sql_version("~> 0.8 and >= 0.8.10")},
       {:igniter, "~> 0.6 and >= 0.6.29", optional: true},
       {:ecto_sql, "~> 3.13"},
       {:ecto, "~> 3.13"},
@@ -229,10 +229,14 @@ defmodule AshPostgres.MixProject do
     end
   end
 
-  defp ash_sql_version(default_version) do
+  defp ash_sql_version(_default_version) do
     case System.get_env("ASH_SQL_VERSION") do
       nil ->
-        default_version
+        [
+          git: "https://github.com/palermo-git/ash_sql.git",
+          branch: "repo-opts-from-context",
+          override: true
+        ]
 
       "local" ->
         [path: "../ash_sql", override: true]
