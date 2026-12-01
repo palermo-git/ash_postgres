@@ -3072,6 +3072,8 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
+  defp batch_repo_context([]), do: %{}
+
   # The keys `bulk_create/3` uses to pair returned rows back up with their changesets when
   # upserting. Positional correlation isn't an option there: the rows PostgreSQL returns are
   # neither guaranteed to be in input order nor guaranteed to be one per input.
