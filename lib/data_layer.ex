@@ -2681,14 +2681,7 @@ defmodule AshPostgres.DataLayer do
 
       try do
         opts =
-          AshSql.repo_opts(
-            repo,
-            AshPostgres.SqlImplementation,
-            nil,
-            options[:tenant],
-            resource,
-            batch_repo_context(changesets)
-          )
+          batch_repo_opts(repo, resource, options[:tenant], changesets)
 
         AshPostgres.Temporal.upsert_all(
           repo,
@@ -2728,14 +2721,7 @@ defmodule AshPostgres.DataLayer do
     # for upserts even on PostgreSQL 17+.
     try do
       opts =
-        AshSql.repo_opts(
-          repo,
-          AshPostgres.SqlImplementation,
-          nil,
-          options[:tenant],
-          resource,
-          batch_repo_context(changesets)
-        )
+        batch_repo_opts(repo, resource, options[:tenant], changesets)
 
       query_opts = Keyword.delete(opts, :prefix)
 
@@ -3045,19 +3031,30 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  # A batch runs as one statement, so every changeset in it must ask for the same repo options.
-  defp batch_repo_context([first | rest]) do
-    repo_opts = first.context[:data_layer][:repo_opts]
+  # A batch runs as one statement, so every changeset in it must resolve to the same repo options.
+  # Ecto reads the first value of a repeated key, so key order and repeats don't count as a difference.
+  defp batch_repo_opts(repo, resource, tenant, changesets) do
+    changesets
+    |> Enum.map(& &1.context[:data_layer][:repo_opts])
+    |> Enum.uniq()
+    |> Enum.map(fn repo_opts ->
+      AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, tenant, resource, %{
+        data_layer: %{repo_opts: repo_opts}
+      })
+    end)
+    |> Enum.uniq_by(&(&1 |> Enum.uniq_by(fn {key, _} -> key end) |> Enum.sort()))
+    |> case do
+      [] ->
+        AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, tenant, resource)
 
-    if Enum.all?(rest, &(&1.context[:data_layer][:repo_opts] == repo_opts)) do
-      first.context
-    else
-      raise ArgumentError,
-            "all changesets in one statement must use the same context.data_layer.repo_opts"
+      [opts] ->
+        opts
+
+      _ ->
+        raise ArgumentError,
+              "all changesets in one statement must use the same context.data_layer.repo_opts"
     end
   end
-
-  defp batch_repo_context([]), do: %{}
 
   # The keys `bulk_create/3` uses to pair returned rows back up with their changesets when
   # upserting. Positional correlation isn't an option there: the rows PostgreSQL returns are
@@ -3093,14 +3090,7 @@ defmodule AshPostgres.DataLayer do
 
     try do
       opts =
-        AshSql.repo_opts(
-          repo,
-          AshPostgres.SqlImplementation,
-          nil,
-          options[:tenant],
-          resource,
-          batch_repo_context(changesets)
-        )
+        batch_repo_opts(repo, resource, options[:tenant], changesets)
 
       query_opts = Keyword.delete(opts, :prefix)
 

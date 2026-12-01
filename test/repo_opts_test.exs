@@ -252,10 +252,10 @@ defmodule AshPostgres.Test.RepoOptsTest do
       context = %{data_layer: %{repo_opts: opts}}
 
       assert {:error, error} = Post |> Ash.Query.set_context(context) |> Ash.read()
-      assert Exception.message(error) =~ "context.data_layer.repo_opts must be"
+      assert Exception.message(error) =~ "unknown options"
 
       assert {:error, error} = Ash.create(Post, %{title: "x"}, context: context)
-      assert Exception.message(error) =~ "context.data_layer.repo_opts must be"
+      assert Exception.message(error) =~ "unknown options"
     end
 
     refute_received {:query, _, _, _}
@@ -271,6 +271,25 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
     assert Exception.message(error) =~ "must use the same context.data_layer.repo_opts"
     refute_received {:query, _, _, _}
+  end
+
+  test "changesets whose repo options differ only in key order share one statement" do
+    first =
+      Ash.Changeset.for_create(Post, :create, %{title: "first"},
+        context: %{data_layer: %{repo_opts: [log: false, telemetry_event: @custom_event]}}
+      )
+
+    second =
+      Ash.Changeset.for_create(Post, :create, %{title: "second"},
+        context: %{data_layer: %{repo_opts: [telemetry_event: @custom_event, log: false]}}
+      )
+
+    watch_queries()
+
+    assert {:ok, [_, _]} =
+             AshPostgres.DataLayer.bulk_create(Post, [first, second], %{return_records?: true})
+
+    assert_received {:query, @custom_event, "INSERT" <> _, _}
   end
 
   defp post_query(post), do: Ash.Query.filter(Post, id == ^post.id)

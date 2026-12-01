@@ -12,8 +12,9 @@ the Ecto repo calls AshPostgres makes for it. The supported options are the
 that control observability:
 
 - `:telemetry_event` sets the query event name. Pass a list of atoms for a
-  custom event, or `nil` to emit no event.
-- `:telemetry_options` adds metadata to the event's `:options` field.
+  custom event, or `nil` or `false` to emit no event.
+- `:telemetry_options` is passed to telemetry handlers as the event's
+  `:options` metadata.
 - `:log` sets the log level for the query, or `false` to disable logging.
 
 ```elixir
@@ -42,17 +43,18 @@ Pass them to one call through the `:context` option, for example
 
 ## Rules
 
-- The value must be a keyword list of the options above, each given at most
-  once, with a value Ecto accepts. Anything else is an error, raised before
-  the statement that would use the options runs. Earlier statements still
-  run: a parent read completes before an invalid option on its related load
-  is rejected.
+- The value must be a keyword list of the options above. AshSql validates it
+  with `Spark.Options`, so anything else is a `Spark.Options.ValidationError`,
+  raised before the statement that would use the options runs. Earlier
+  statements still run: a parent read completes before an invalid option on
+  its related load is rejected.
 - The tenant and the timeout come from Ash's own options, never from
   `repo_opts`.
 - An update or destroy built from a query and a changeset uses the
   changeset's options when it has them, and the query's otherwise.
 - A bulk action runs each batch as one statement, so every changeset in a
-  batch must use the same options; a batch that mixes them is an error.
+  batch must use the same options, in any order; a batch that mixes them is
+  an error.
 - A related load that runs its own query uses that query's options. To set
   them, use the destination action's preparation or the load's query; the
   parent query's options do not carry over. A count that Ash computes inside
