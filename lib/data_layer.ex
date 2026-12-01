@@ -1002,9 +1002,10 @@ defmodule AshPostgres.DataLayer do
 
   # The changeset's repo options take precedence over those of the query it runs through.
   defp mutation_context(changeset, query) do
-    if changeset.context[:data_layer][:repo_opts],
-      do: changeset.context,
-      else: query_context(query)
+    case changeset.context[:data_layer][:repo_opts] do
+      nil -> query_context(query)
+      _ -> changeset.context
+    end
   end
 
   # Only the repo options carry over to a query built for another resource or changeset.
@@ -3044,9 +3045,18 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
-  # A batch runs as one statement, so it takes the first changeset's context, as it does for the
-  # schema and atomics.
-  defp batch_repo_context([first | _]), do: first.context
+  # A batch runs as one statement, so every changeset in it must ask for the same repo options.
+  defp batch_repo_context([first | rest]) do
+    repo_opts = first.context[:data_layer][:repo_opts]
+
+    if Enum.all?(rest, &(&1.context[:data_layer][:repo_opts] == repo_opts)) do
+      first.context
+    else
+      raise ArgumentError,
+            "all changesets in one statement must use the same context.data_layer.repo_opts"
+    end
+  end
+
   defp batch_repo_context([]), do: %{}
 
   # The keys `bulk_create/3` uses to pair returned rows back up with their changesets when

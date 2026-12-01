@@ -7,6 +7,7 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
   alias AshPostgres.Test.Author
   alias AshPostgres.Test.Post
+  alias AshPostgres.Test.Temporal.Member
   alias AshPostgres.Test.Temporal.Tier
 
   require Ash.Query
@@ -42,7 +43,8 @@ defmodule AshPostgres.Test.RepoOptsTest do
     author = Ash.create!(Author, %{first_name: "a"})
     Ash.create!(Post, %{title: "p", author_id: author.id})
     authors = Ash.Query.filter(Author, id == ^author.id)
-    posts = Post |> Ash.Query.for_read(:paginated) |> Ash.Query.page(limit: 1, count: true)
+    # A limited load runs as its own lateral join read.
+    posts = Ash.Query.limit(Post, 1)
     watch_queries()
 
     assert [_] =
@@ -54,13 +56,38 @@ defmodule AshPostgres.Test.RepoOptsTest do
     assert_received {:query, @default_event, "SELECT" <> _, _}
     refute_received {:query, @custom_event, _, _}
 
-    # A paginated, counted load runs as a lateral join read and a lateral join count.
-    assert [%{posts: %Ash.Page.Offset{count: 1, results: [_]}}] =
+    assert [%{posts: [_]}] =
              authors
              |> Ash.Query.load(posts: Ash.Query.set_context(posts, @context))
              |> Ash.read!()
 
     assert_query("SELECT")
+    refute_received {:query, _, _, _}
+  end
+
+  test "a lateral join aggregate uses its destination query's repo options" do
+    author = Ash.create!(Author, %{first_name: "a"})
+    Ash.create!(Post, %{title: "p", author_id: author.id})
+    relationship = Ash.Resource.Info.relationship(Author, :posts)
+
+    path = [
+      {Ash.Query.new(Author), relationship.source_attribute, relationship.destination_attribute,
+       relationship}
+    ]
+
+    {:ok, count} = Ash.Query.Aggregate.new(Post, :count, :count)
+    {:ok, query} = Post |> Ash.Query.set_context(@context) |> Ash.Query.data_layer_query()
+    watch_queries()
+
+    assert {:ok, _} =
+             AshPostgres.DataLayer.run_aggregate_query_with_lateral_join(
+               query,
+               [count],
+               [author],
+               Post,
+               path
+             )
+
     assert_query("SELECT")
   end
 
@@ -114,11 +141,24 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
     assert_query("INSERT")
     assert_query("SELECT")
+
+    assert %{title: "new a"} =
+             Ash.create!(Post, %{id: a.id, title: "skipped"},
+               context: @context,
+               return_skipped_upsert?: true,
+               upsert?: true,
+               upsert_fields: [:title],
+               upsert_condition: Ash.Expr.expr(false)
+             )
+
+    assert_query("INSERT")
+    assert_query("SELECT")
   end
 
   test "atomic bulk updates and destroys use repo options from both inputs" do
     post = Ash.create!(Post, %{title: "before"})
     query = post_query(post)
+    suppressed = %{data_layer: %{repo_opts: [telemetry_event: nil]}}
     watch_queries()
 
     assert %Ash.BulkResult{status: :success, records: [%{title: "after"}]} =
@@ -132,8 +172,11 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
     assert_query("WITH")
 
+    # The changeset's options win over the query's.
     assert %Ash.BulkResult{status: :success, records: [_]} =
-             Ash.bulk_destroy!(query, :destroy, %{},
+             query
+             |> Ash.Query.set_context(suppressed)
+             |> Ash.bulk_destroy!(:destroy, %{},
                context: @context,
                strategy: :atomic,
                return_records?: true
@@ -194,6 +237,16 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
     assert :ok = Ash.destroy!(tier, action: :archive_parent_first, context: @context)
     assert_query("WITH", event)
+
+    Ash.create!(Member, %{id: 124, email: "member@example.com"})
+    watch_queries(event, ~s("member"), {__MODULE__, :member})
+
+    assert %Ash.BulkResult{status: :success} =
+             Member
+             |> Ash.Query.filter(id == 124)
+             |> Ash.bulk_destroy!(:destroy, %{}, context: @context, strategy: :atomic)
+
+    assert_query("WITH", event)
   end
 
   test "nil suppresses telemetry on reads and upserts" do
@@ -233,11 +286,23 @@ defmodule AshPostgres.Test.RepoOptsTest do
     refute_received {:query, _, _, _}
   end
 
+  test "changesets with different repo options cannot share one statement" do
+    first = Ash.Changeset.for_create(Post, :create, %{title: "first"}, context: @context)
+    second = Ash.Changeset.for_create(Post, :create, %{title: "second"})
+    watch_queries()
+
+    assert {:error, error} =
+             AshPostgres.DataLayer.bulk_create(Post, [first, second], %{return_records?: true})
+
+    assert Exception.message(error) =~ "must use the same context.data_layer.repo_opts"
+    refute_received {:query, _, _, _}
+  end
+
   defp post_query(post), do: Ash.Query.filter(Post, id == ^post.id)
 
-  defp watch_queries(default_event \\ @default_event, table \\ ~s("posts")) do
+  defp watch_queries(default_event \\ @default_event, table \\ ~s("posts"), id \\ __MODULE__) do
     pid = self()
-    handler = {__MODULE__, pid}
+    handler = {id, pid}
 
     :ok =
       :telemetry.attach_many(

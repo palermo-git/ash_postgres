@@ -451,6 +451,8 @@ defmodule AshPostgres.Temporal do
   defp run(repo, kind, query, resource, as_of, opts) do
     query = Map.delete(query, :__ash_bindings__)
     {prefix, opts} = Keyword.pop(opts, :prefix)
+    # Temporal writes run under the repo's own timeout.
+    opts = Keyword.delete(opts, :timeout)
 
     query =
       if prefix && !query.prefix, do: Ecto.Query.put_query_prefix(query, prefix), else: query

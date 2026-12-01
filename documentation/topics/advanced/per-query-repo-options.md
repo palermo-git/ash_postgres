@@ -43,15 +43,20 @@ Pass them to one call through the `:context` option, for example
 ## Rules
 
 - The value must be a keyword list of the options above, each given at most
-  once. Anything else returns an error before any SQL runs.
+  once, with a value Ecto accepts. Anything else is an error, raised before
+  the statement that would use the options runs. Earlier statements still
+  run: a parent read completes before an invalid option on its related load
+  is rejected.
 - The tenant and the timeout come from Ash's own options, never from
   `repo_opts`.
 - An update or destroy built from a query and a changeset uses the
   changeset's options when it has them, and the query's otherwise.
-- A bulk action runs each batch as one statement with the options of the
-  batch's first changeset.
-- A related load runs its own query and uses that query's options. To set
+- A bulk action runs each batch as one statement, so every changeset in a
+  batch must use the same options; a batch that mixes them is an error.
+- A related load that runs its own query uses that query's options. To set
   them, use the destination action's preparation or the load's query; the
-  parent query's options do not carry over.
+  parent query's options do not carry over. A count that Ash computes inside
+  the parent's statement, such as a paginated load's count, runs with the
+  parent's options.
 - Transaction commands, tenant provisioning and migrations use the repo's own
   configuration.

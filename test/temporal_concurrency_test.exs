@@ -146,12 +146,12 @@ defmodule AshPostgres.TemporalConcurrencyTest do
     Task.await(task)
   end
 
-  defp change_tier(id, tier, as_of) do
+  defp change_tier(id, tier, as_of, context \\ %{}) do
     Subscription
     |> Ash.Query.filter(id == ^id)
     |> Ash.Query.as_of(as_of)
     |> Ash.read_one!()
-    |> Ash.Changeset.for_update(:change_tier, %{tier: tier})
+    |> Ash.Changeset.for_update(:change_tier, %{tier: tier}, context: context)
     |> Ash.Changeset.as_of(as_of)
     |> Ash.update!()
   end
@@ -294,5 +294,30 @@ defmodule AshPostgres.TemporalConcurrencyTest do
              [@feb1, @mar1, "a", 2],
              [@mar1, nil, "a", 1]
            ] = timeline(101, "tier, seats")
+  end
+
+  test "a retried write keeps its repo options" do
+    event = [:ash_postgres, :temporal_retry_test, :query]
+    handler = {__MODULE__, :retry}
+    :ok = :telemetry.attach(handler, event, &__MODULE__.handle_query/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+    context = %{data_layer: %{repo_opts: [telemetry_event: event]}}
+
+    held = hold_open(fn -> change_tier(101, "a", @feb1) end)
+    race(held, fn -> change_tier(101, "b", @jan15, context) end)
+
+    # The first attempt meets the split and writes nothing; the retry runs with the same options.
+    assert [_, _ | _] = for({:query, "WITH" <> _} <- flush(), do: :split)
+  end
+
+  def handle_query(_event, _measurements, %{query: query}, parent),
+    do: send(parent, {:query, query})
+
+  defp flush do
+    receive do
+      message -> [message | flush()]
+    after
+      0 -> []
+    end
   end
 end
