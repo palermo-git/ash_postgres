@@ -68,6 +68,8 @@ defmodule AshPostgres.Merge do
     * `:report_action?` - when true, append `merge_action()` and tag returned records with
       `:upsert_action` (`:update`) metadata
 
+    * `:query_opts` - options passed to the SQL query
+
   Source rows that match no target row are ignored (`WHEN NOT MATCHED THEN DO NOTHING`).
 
   Returns `{count, records | nil}`.
@@ -143,7 +145,7 @@ defmodule AshPostgres.Merge do
 
     params = values_params ++ on_predicate_params ++ when_matched_cond_params ++ set_params
 
-    result = repo.query!(sql, params)
+    result = repo.query!(sql, params, opts[:query_opts] || [])
 
     # Postgrex does not parse the `MERGE <n>` command tag, so `num_rows` is reported as 0.
     # When we requested RETURNING, the affected count is the number of returned rows.

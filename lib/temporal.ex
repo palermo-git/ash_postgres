@@ -94,13 +94,21 @@ defmodule AshPostgres.Temporal do
   parameter — it can't be a per-row column). Changesets with differing `as_of`s are
   grouped and run as one statement each, inside a transaction. Returns `{:ok, records}`.
   """
-  def upsert_all(repo, resource, changesets, upsert_keys, upsert_fields \\ nil, prefix \\ nil) do
+  def upsert_all(
+        repo,
+        resource,
+        changesets,
+        upsert_keys,
+        upsert_fields \\ nil,
+        opts \\ []
+      ) do
     groups = Enum.group_by(changesets, & &1.as_of)
+    {prefix, opts} = Keyword.pop(opts, :prefix)
 
     # The tenant's schema under context multitenancy, else the resource's `schema`
     prefix = prefix || get_in(hd(changesets).context, [:data_layer, :schema])
     qtable = quote_table(prefix, AshPostgres.DataLayer.Info.table(resource))
-    col_types = column_types(repo, qtable)
+    col_types = column_types(repo, qtable, opts)
 
     records =
       transaction(repo, fn ->
@@ -113,7 +121,8 @@ defmodule AshPostgres.Temporal do
             group,
             upsert_keys,
             upsert_fields,
-            as_of
+            as_of,
+            opts
           )
         end)
       end)
@@ -130,6 +139,7 @@ defmodule AshPostgres.Temporal do
          upsert_keys,
          upsert_fields,
          as_of,
+         opts,
          attempt \\ 1
        ) do
     attribute = Ash.Resource.Info.temporal_attribute(resource)
@@ -239,7 +249,7 @@ defmodule AshPostgres.Temporal do
         ~s|FROM "__conflict" WHERE conflict|
 
     {columns, %{"ok" => written, "skipped" => skipped, "conflict" => conflict}} =
-      by_status(split!(repo, resource, sql, params))
+      by_status(split!(repo, resource, sql, params, opts))
 
     retry = fn retried ->
       if attempt < @attempts do
@@ -252,6 +262,7 @@ defmodule AshPostgres.Temporal do
           upsert_keys,
           upsert_fields,
           as_of,
+          opts,
           attempt + 1
         )
       else
@@ -290,12 +301,12 @@ defmodule AshPostgres.Temporal do
     |> tag_bulk_refs(changesets, upsert_keys)
   end
 
-  defp split!(repo, resource, sql, params) do
+  defp split!(repo, resource, sql, params, opts) do
     table = AshPostgres.DataLayer.Info.table(resource)
     pkey = "#{table}_pkey"
 
     try do
-      repo.query!(sql, params)
+      repo.query!(sql, params, opts)
     rescue
       e in Postgrex.Error ->
         case e do
@@ -411,12 +422,13 @@ defmodule AshPostgres.Temporal do
 
   # The Postgres type of each column (e.g. `"integer"`, `"tstzrange"`) so `VALUES` params
   # can be cast — otherwise they default to `text` and join/compare against typed columns.
-  defp column_types(repo, qtable) do
+  defp column_types(repo, qtable, opts) do
     %{rows: rows} =
       repo.query!(
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a " <>
           "WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped",
-        [qtable]
+        [qtable],
+        opts
       )
 
     Map.new(rows, fn [name, type] -> {name, type} end)
@@ -427,17 +439,18 @@ defmodule AshPostgres.Temporal do
   defp portion(instant), do: %Ash.Range{lower: instant, upper: nil, bounds: :"[)"}
 
   @doc "Run a temporal UPDATE over `as_of`'s portion. Returns `{count, loaded_records | nil}`."
-  def update_all(repo, query, resource, as_of, prefix \\ nil) do
-    run(repo, :update_all, query, resource, as_of, prefix)
+  def update_all(repo, query, resource, as_of, opts \\ []) do
+    run(repo, :update_all, query, resource, as_of, opts)
   end
 
   @doc "Run a temporal DELETE over `as_of`'s portion. Returns `{count, loaded_records | nil}`."
-  def delete_all(repo, query, resource, as_of, prefix \\ nil) do
-    run(repo, :delete_all, query, resource, as_of, prefix)
+  def delete_all(repo, query, resource, as_of, opts \\ []) do
+    run(repo, :delete_all, query, resource, as_of, opts)
   end
 
-  defp run(repo, kind, query, resource, as_of, prefix) do
+  defp run(repo, kind, query, resource, as_of, opts) do
     query = Map.delete(query, :__ash_bindings__)
+    {prefix, opts} = Keyword.pop(opts, :prefix)
 
     query =
       if prefix && !query.prefix, do: Ecto.Query.put_query_prefix(query, prefix), else: query
@@ -452,7 +465,7 @@ defmodule AshPostgres.Temporal do
     range = "tstzrange($1::timestamptz, #{if upper, do: "$2::timestamptz", else: "NULL"})"
     sql = split_portion(sql, kind, resource, range, returning?)
     bounds = if upper, do: [lower, upper], else: [lower]
-    result = write(repo, resource, sql, bounds ++ params)
+    result = write(repo, resource, sql, bounds ++ params, opts)
 
     if returning? do
       {length(result.rows), load_rows(repo, resource, result.columns, result.rows)}
@@ -571,12 +584,12 @@ defmodule AshPostgres.Temporal do
 
   # Runs a split, and runs it again while it reports a conflict (see the moduledoc). A
   # conflicting statement wrote nothing, so there's nothing to undo first.
-  defp write(repo, resource, sql, params, attempt \\ 1) do
-    case by_status(split!(repo, resource, sql, params)) do
+  defp write(repo, resource, sql, params, opts, attempt \\ 1) do
+    case by_status(split!(repo, resource, sql, params, opts)) do
       # Retried in a transaction, so the versions this attempt locked stay locked and can't
       # move again under the next one.
       {_, %{"conflict" => [_ | _]}} when attempt < @attempts ->
-        transaction(repo, fn -> write(repo, resource, sql, params, attempt + 1) end)
+        transaction(repo, fn -> write(repo, resource, sql, params, opts, attempt + 1) end)
 
       {_, %{"conflict" => [_ | _]}} ->
         raise AshPostgres.Temporal.WriteConflict, resource: resource, attempts: @attempts

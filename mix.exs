@@ -119,6 +119,7 @@ defmodule AshPostgres.MixProject do
         "documentation/topics/advanced/partitioned-tables.md",
         "documentation/topics/advanced/schema-based-multitenancy.md",
         "documentation/topics/advanced/using-multiple-repos.md",
+        "documentation/topics/advanced/per-query-repo-options.md",
         "documentation/topics/advanced/upserts.md",
         "documentation/topics/advanced/temporal-resources.md",
         {"documentation/dsls/DSL-AshPostgres.DataLayer.md",
@@ -190,7 +191,7 @@ defmodule AshPostgres.MixProject do
     [
       {:ash, ash_version("~> 3.37 and >= 3.37.6")},
       {:spark, "~> 2.3 and >= 2.3.4"},
-      {:ash_sql, ash_sql_version("~> 0.8 and >= 0.8.9")},
+      {:ash_sql, ash_sql_version("~> 0.8 and >= 0.8.10")},
       {:igniter, "~> 0.6 and >= 0.6.29", optional: true},
       {:ecto_sql, "~> 3.13"},
       {:ecto, "~> 3.13"},
