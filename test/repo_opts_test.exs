@@ -209,15 +209,16 @@ defmodule AshPostgres.Test.RepoOptsTest do
 
     assert_query("WITH", event)
 
-    assert :ok = Ash.destroy!(tier, action: :archive_parent_first, context: @context)
-    assert_query("WITH", event)
-
-    Ash.create!(Member, %{id: 124, email: "member@example.com"})
+    member = Ash.create!(Member, %{id: 124, email: "one@example.com"})
+    Ash.create!(Member, %{id: 125, email: "two@example.com"})
     watch_queries(event, ~s("member"), {__MODULE__, :member})
+
+    assert :ok = Ash.destroy!(member, context: @context)
+    assert_query("WITH", event)
 
     assert %Ash.BulkResult{status: :success} =
              Member
-             |> Ash.Query.filter(id == 124)
+             |> Ash.Query.filter(id == 125)
              |> Ash.bulk_destroy!(:destroy, %{}, context: @context, strategy: :atomic)
 
     assert_query("WITH", event)
