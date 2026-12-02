@@ -16,6 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         postgres-version: ["14", "15", "16", "17", "18"]
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+      security-events: write
     uses: ash-project/ash/.github/workflows/ash-ci.yml@main
     with:
       postgres: true
