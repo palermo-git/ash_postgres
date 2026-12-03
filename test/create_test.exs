@@ -42,6 +42,21 @@ defmodule AshPostgres.CreateTest do
              |> Ash.create()
   end
 
+  test "a skipped upsert tags its lookup" do
+    params = %{title: "fredfoo", uniq_if_contains_foo: "foo", price: 10}
+    %{id: id} = Ash.create!(Post, params)
+
+    assert %Post{id: ^id} = post =
+             Post
+             |> Ash.Changeset.for_create(:upsert_with_filter, params)
+             |> Ash.Changeset.set_context(capture_repo_queries())
+             |> Ash.create!(return_skipped_upsert?: true)
+
+    assert Ash.Resource.get_metadata(post, :upsert_skipped)
+    assert_receive {:repo_query, "SELECT " <> sql}
+    assert sql =~ ~s("posts")
+  end
+
   test "skips upsert with filter" do
     assert {:ok, %Post{id: id}} =
              Post

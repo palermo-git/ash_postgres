@@ -9,6 +9,26 @@ defmodule AshPostgres.BulkUpdateTest do
   require Ash.Expr
   require Ash.Query
 
+  test "atomic bulk updates merge query and changeset telemetry options" do
+    post = Ash.create!(Post, %{title: "before"})
+    %{data_layer: %{repo_opts: repo_opts}} = capture_repo_queries()
+    query_opts = Keyword.put(repo_opts, :telemetry_options, [])
+    changeset_opts = Keyword.take(repo_opts, [:telemetry_options])
+
+    assert %Ash.BulkResult{status: :success, records: [%Post{title: "after"}]} =
+             Post
+             |> Ash.Query.for_read(:read)
+             |> Ash.Query.set_context(%{data_layer: %{repo_opts: query_opts}})
+             |> Ash.Query.filter(id == ^post.id)
+             |> Ash.bulk_update!(:update, %{title: "after"},
+               context: %{data_layer: %{repo_opts: changeset_opts}},
+               strategy: :atomic,
+               return_records?: true
+             )
+
+    assert_receive {:repo_query, "UPDATE " <> _}
+  end
+
   test "bulk updates can run with nothing in the table" do
     Ash.bulk_update!(Post, :update, %{title: "new_title"})
   end

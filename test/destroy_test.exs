@@ -6,6 +6,18 @@ defmodule AshPostgres.DestroyTest do
   use AshPostgres.RepoCase, async: false
   alias AshPostgres.Test.{Permalink, Post}
 
+  test "single destroys tag the delete statement" do
+    post = Ash.create!(Post, %{title: "repo opts"})
+
+    assert :ok =
+             post
+             |> Ash.Changeset.for_destroy(:destroy)
+             |> Ash.Changeset.set_context(capture_repo_queries())
+             |> Ash.destroy!()
+
+    assert_receive {:repo_query, "DELETE " <> _}
+  end
+
   test "destroy with undeclared foreign key constraint reports delete action" do
     Ecto.Adapters.SQL.query!(TestRepo, """
     CREATE TABLE undeclared_fk_children (

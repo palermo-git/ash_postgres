@@ -65,6 +65,7 @@ defmodule AshPostgres.Merge do
     * `:when_matched_condition_query` - optional `Ecto.Query` (`select: 1`, `where: <cond>`) whose
       WHERE becomes `WHEN MATCHED AND (<cond>)` (may reference `EXCLUDED`)
     * `:returning` - `true`, a list of fields, or `false`/`nil`
+    * `:query_opts` - options forwarded to `repo.query!/3`
     * `:report_action?` - when true, append `merge_action()` and tag returned records with
       `:upsert_action` (`:update`) metadata
 
@@ -143,7 +144,7 @@ defmodule AshPostgres.Merge do
 
     params = values_params ++ on_predicate_params ++ when_matched_cond_params ++ set_params
 
-    result = repo.query!(sql, params)
+    result = repo.query!(sql, params, opts[:query_opts] || [])
 
     # Postgrex does not parse the `MERGE <n>` command tag, so `num_rows` is reported as 0.
     # When we requested RETURNING, the affected count is the number of returned rows.

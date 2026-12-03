@@ -9,6 +9,30 @@ defmodule AshPostgres.BulkCreateTest do
   require Ash.Query
   import Ash.Expr
 
+  test "bulk inserts tag the statement" do
+    assert %Ash.BulkResult{status: :success, records: [_, _]} =
+             Ash.bulk_create([%{title: "one"}, %{title: "two"}], Post, :create,
+               context: capture_repo_queries(),
+               return_records?: true
+             )
+
+    assert_receive {:repo_query, "INSERT " <> _}
+  end
+
+  test "one insert cannot use different telemetry options for each row" do
+    assert %Ash.BulkResult{status: :error, errors: [error | _]} =
+             Ash.bulk_create(
+               [%{title: "one"}, %{title: "two"}],
+               Post,
+               :create_with_row_repo_options,
+               return_errors?: true,
+               batch_size: 2
+             )
+
+    assert Exception.message(error) =~ "must use the same repo options"
+    assert Ash.read!(Post) == []
+  end
+
   describe "bulk creates" do
     test "bulk creates insert each input" do
       Ash.bulk_create!([%{title: "fred"}, %{title: "george"}], Post, :create)
@@ -408,6 +432,23 @@ defmodule AshPostgres.BulkCreateTest do
       assert Enum.all?(records, & &1.id)
 
       assert [10, 20] == Post |> Ash.read!() |> Enum.map(& &1.price) |> Enum.sort()
+    end
+
+    test "skipped bulk upserts tag their lookup" do
+      params = %{title: "fredfoo", uniq_if_contains_foo: "1foo", price: 10}
+      %{id: id} = Ash.create!(Post, params)
+
+      assert %Ash.BulkResult{status: :success, records: [%Post{id: ^id} = post]} =
+               Ash.bulk_create([params], Post, :upsert_with_no_filter,
+                 context: capture_repo_queries(),
+                 upsert_condition: expr(price != upsert_conflict(:price)),
+                 return_records?: true,
+                 return_skipped_upsert?: true
+               )
+
+      assert Ash.Resource.get_metadata(post, :upsert_skipped)
+      assert_receive {:repo_query, "SELECT " <> sql}
+      assert sql =~ ~s("posts")
     end
 
     test "bulk upsert returns skipped records with return_skipped_upsert?" do

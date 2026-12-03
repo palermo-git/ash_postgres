@@ -936,7 +936,8 @@ defmodule AshPostgres.DataLayer do
             AshPostgres.SqlImplementation,
             repo_timeout(query),
             nil,
-            resource
+            resource,
+            query.__ash_bindings__.context
           )
         )
         |> AshSql.Query.remap_mapped_fields(query)
@@ -968,6 +969,33 @@ defmodule AshPostgres.DataLayer do
   end
 
   defp repo_timeout(_), do: nil
+
+  defp mutation_repo_opts(repo, query, changeset) do
+    query_opts = query.__ash_bindings__.context[:data_layer][:repo_opts]
+    changeset_opts = changeset.context[:data_layer][:repo_opts]
+
+    repo_opts =
+      cond do
+        is_nil(query_opts) -> changeset_opts
+        is_nil(changeset_opts) -> query_opts
+        not Keyword.keyword?(query_opts) -> query_opts
+        not Keyword.keyword?(changeset_opts) -> changeset_opts
+        true -> Keyword.merge(query_opts, changeset_opts)
+      end
+
+    AshSql.repo_opts(
+      repo,
+      AshPostgres.SqlImplementation,
+      changeset.timeout,
+      changeset.tenant,
+      changeset.resource,
+      %{data_layer: %{repo_opts: repo_opts}}
+    )
+  end
+
+  defp repo_opts_context(context) do
+    %{data_layer: Map.take(context[:data_layer] || %{}, [:repo_opts])}
+  end
 
   @impl true
   def functions(resource) do
@@ -1079,13 +1107,15 @@ defmodule AshPostgres.DataLayer do
           |> elem(0)
           |> Map.get(:resource)
 
+        context = query.__ash_bindings__.context
         subquery = from(row in subquery(lateral_join_query), as: ^0, select: %{})
 
         subquery =
           AshSql.Bindings.default_bindings(
             subquery,
             source_resource,
-            AshPostgres.SqlImplementation
+            AshPostgres.SqlImplementation,
+            repo_opts_context(context)
           )
 
         {global_filter, can_group} =
@@ -1151,7 +1181,8 @@ defmodule AshPostgres.DataLayer do
                       AshPostgres.SqlImplementation,
                       repo_timeout(query),
                       nil,
-                      source_resource
+                      source_resource,
+                      context
                     )
                   )
               end
@@ -1214,7 +1245,8 @@ defmodule AshPostgres.DataLayer do
               AshPostgres.SqlImplementation,
               repo_timeout(lateral_join_query),
               nil,
-              source_resource
+              source_resource,
+              query.__ash_bindings__.context
             )
           )
           |> AshSql.Query.remap_mapped_fields(
@@ -1937,14 +1969,7 @@ defmodule AshPostgres.DataLayer do
 
       {:ok, query} ->
         try do
-          repo_opts =
-            AshSql.repo_opts(
-              repo,
-              AshPostgres.SqlImplementation,
-              changeset.timeout,
-              changeset.tenant,
-              changeset.resource
-            )
+          repo_opts = mutation_repo_opts(repo, query, changeset)
 
           case AshSql.Atomics.query_with_atomics(
                  resource,
@@ -2499,14 +2524,7 @@ defmodule AshPostgres.DataLayer do
 
       {:ok, query} ->
         try do
-          repo_opts =
-            AshSql.repo_opts(
-              repo,
-              AshPostgres.SqlImplementation,
-              changeset.timeout,
-              changeset.tenant,
-              changeset.resource
-            )
+          repo_opts = mutation_repo_opts(repo, query, changeset)
 
           query =
             if options[:return_records?] do
@@ -2608,9 +2626,18 @@ defmodule AshPostgres.DataLayer do
       repo =
         AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, ash_query)
 
+      source_context = context.calculation_context.source_context
+
+      repo_opts =
+        AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, nil, resource, source_context)
+        |> Keyword.delete(:prefix)
+
       with_savepoint(repo, query, fn ->
         {:ok,
-         repo.one(query) |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.reverse()}
+         repo.one(query, repo_opts)
+         |> Enum.sort_by(&elem(&1, 0))
+         |> Enum.map(&elem(&1, 1))
+         |> Enum.reverse()}
       end)
     rescue
       e ->
@@ -2655,14 +2682,32 @@ defmodule AshPostgres.DataLayer do
     end
   end
 
+  @doc false
+  def bulk_repo_context(changesets) do
+    # One statement has one set of options.
+    case changesets
+         |> Enum.map(fn changeset ->
+           case changeset.context[:data_layer][:repo_opts] do
+             nil -> []
+             opts -> opts
+           end
+         end)
+         |> Enum.uniq() do
+      [repo_opts] ->
+        %{data_layer: %{repo_opts: repo_opts}}
+
+      _ ->
+        raise Ash.Error.Changes.InvalidChanges,
+          message: "changesets in one statement must use the same repo options"
+    end
+  end
+
   defp do_bulk_create(resource, stream, options) do
     changesets = Enum.to_list(stream)
 
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, Enum.at(changesets, 0))
 
-    opts = AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
-
-    opts =
+    returning =
       if options.return_records? do
         returning =
           case options[:action_select] do
@@ -2678,21 +2723,16 @@ defmodule AshPostgres.DataLayer do
         # fields out of the records afterwards, so this doesn't widen what callers observe.
         # Identity keys that aren't attributes (an identity over a calculation, e.g.
         # `upper(thing)`) have no column to return and are left out.
-        returning =
-          if options[:upsert?] && is_list(returning) do
-            correlation_keys =
-              resource
-              |> upsert_correlation_keys(options)
-              |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
+        if options[:upsert?] && is_list(returning) do
+          correlation_keys =
+            resource
+            |> upsert_correlation_keys(options)
+            |> Enum.filter(&Ash.Resource.Info.attribute(resource, &1))
 
-            Enum.uniq(returning ++ correlation_keys)
-          else
-            returning
-          end
-
-        Keyword.put(opts, :returning, returning)
-      else
-        opts
+          Enum.uniq(returning ++ correlation_keys)
+        else
+          returning
+        end
       end
 
     source = resolve_source(resource, Enum.at(changesets, 0))
@@ -2703,6 +2743,18 @@ defmodule AshPostgres.DataLayer do
     # updated as `:upsert_action` metadata. `MERGE` offers neither, which is why it is not used
     # for upserts even on PostgreSQL 17+.
     try do
+      opts =
+        AshSql.repo_opts(
+          repo,
+          AshPostgres.SqlImplementation,
+          nil,
+          options[:tenant],
+          resource,
+          bulk_repo_context(changesets)
+        )
+
+      opts = if returning, do: Keyword.put(opts, :returning, returning), else: opts
+
       opts =
         if options[:upsert?] do
           # Ash groups changesets by atomics before dispatching them to the data layer
@@ -2813,7 +2865,8 @@ defmodule AshPostgres.DataLayer do
               on_conflict: opts[:on_conflict],
               conflict_target: opts[:conflict_target],
               returning: opts[:returning],
-              query_opts: Keyword.take(opts, [:timeout, :log, :telemetry_options])
+              query_opts:
+                Keyword.take(opts, [:timeout, :log, :telemetry_event, :telemetry_options])
             )
           end)
         else
@@ -2866,6 +2919,7 @@ defmodule AshPostgres.DataLayer do
                     query -> Ash.Query.do_filter(query, identity.where)
                   end)
                   |> Ash.Query.set_tenant(changeset.tenant)
+                  |> Ash.Query.set_context(repo_opts_context(changeset.context))
                   |> filter_by_attribute_tenant(changeset.tenant)
 
                 with {:ok, ecto_query} <- Ash.Query.data_layer_query(ash_query),
@@ -3002,27 +3056,35 @@ defmodule AshPostgres.DataLayer do
     changesets = Enum.to_list(changesets)
     changeset = Enum.at(changesets, 0)
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, changeset)
-    opts = AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
-
-    opts =
-      if options[:return_records?] do
-        returning =
-          case options[:action_select] do
-            nil -> true
-            [] -> Ash.Resource.Info.primary_key(resource)
-            fields -> fields
-          end
-
-        Keyword.put(opts, :returning, returning)
-      else
-        opts
-      end
-
     source = resolve_source(resource, changeset)
     pkey = Ash.Resource.Info.primary_key(resource)
     %{atomics: atomics, filter: filter} = changeset
 
     try do
+      opts =
+        AshSql.repo_opts(
+          repo,
+          AshPostgres.SqlImplementation,
+          nil,
+          options[:tenant],
+          resource,
+          bulk_repo_context(changesets)
+        )
+
+      opts =
+        if options[:return_records?] do
+          returning =
+            case options[:action_select] do
+              nil -> true
+              [] -> Ash.Resource.Info.primary_key(resource)
+              fields -> fields
+            end
+
+          Keyword.put(opts, :returning, returning)
+        else
+          opts
+        end
+
       # Each entry carries the primary key (for matching) plus this record's changed attributes.
       entries =
         Enum.map(changesets, fn cs -> Map.merge(Map.take(cs.data, pkey), cs.attributes) end)
@@ -3083,7 +3145,9 @@ defmodule AshPostgres.DataLayer do
             when_matched_condition_query: when_matched_condition_query,
             on_not_matched: :do_nothing,
             returning: opts[:returning],
-            report_action?: true
+            report_action?: true,
+            query_opts:
+              Keyword.take(opts, [:timeout, :log, :telemetry_event, :telemetry_options])
           )
         end)
 
@@ -4496,6 +4560,7 @@ defmodule AshPostgres.DataLayer do
               query -> Ash.Query.do_filter(query, identity.where)
             end)
             |> Ash.Query.set_tenant(changeset.tenant)
+            |> Ash.Query.set_context(repo_opts_context(changeset.context))
             |> filter_by_attribute_tenant(changeset.tenant)
 
           {:ok,
@@ -4823,7 +4888,8 @@ defmodule AshPostgres.DataLayer do
                 AshPostgres.SqlImplementation,
                 changeset.timeout,
                 changeset.tenant,
-                changeset.resource
+                changeset.resource,
+                changeset.context
               )
 
             query = Ecto.Query.exclude(query, :select)

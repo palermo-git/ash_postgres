@@ -102,7 +102,23 @@ defmodule AshPostgres.Temporal do
         upsert_fields \\ nil,
         repo_opts \\ []
       ) do
-    groups = Enum.group_by(changesets, & &1.as_of)
+    groups =
+      changesets
+      |> Enum.group_by(& &1.as_of)
+      |> Enum.map(fn {as_of, group} ->
+        group_repo_opts =
+          AshSql.repo_opts(
+            repo,
+            AshPostgres.SqlImplementation,
+            nil,
+            nil,
+            resource,
+            AshPostgres.DataLayer.bulk_repo_context(group)
+          )
+          |> Keyword.delete(:prefix)
+
+        {as_of, group, Keyword.merge(repo_opts, group_repo_opts)}
+      end)
 
     # The tenant's schema under context multitenancy, else the resource's `schema`
     prefix = repo_opts[:prefix] || get_in(hd(changesets).context, [:data_layer, :schema])
@@ -111,7 +127,7 @@ defmodule AshPostgres.Temporal do
 
     records =
       transaction(repo, repo_opts, fn ->
-        Enum.flat_map(groups, fn {as_of, group} ->
+        Enum.flat_map(groups, fn {as_of, group, group_repo_opts} ->
           upsert_group(
             repo,
             resource,
@@ -121,7 +137,7 @@ defmodule AshPostgres.Temporal do
             upsert_keys,
             upsert_fields,
             as_of,
-            repo_opts
+            group_repo_opts
           )
         end)
       end)
@@ -427,7 +443,7 @@ defmodule AshPostgres.Temporal do
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a " <>
           "WHERE a.attrelid = $1::text::regclass AND a.attnum > 0 AND NOT a.attisdropped",
         [qtable],
-        repo_opts
+        Keyword.take(repo_opts, [:timeout])
       )
 
     Map.new(rows, fn [name, type] -> {name, type} end)
@@ -657,7 +673,7 @@ defmodule AshPostgres.Temporal do
     if repo.in_transaction?() do
       fun.()
     else
-      {:ok, result} = repo.transaction(fun, repo_opts)
+      {:ok, result} = repo.transaction(fun, Keyword.take(repo_opts, [:timeout]))
       result
     end
   end
