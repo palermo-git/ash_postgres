@@ -171,6 +171,19 @@ defmodule AshPostgres.Test.UpsertTest do
     end
   end
 
+  test "upserts tag their conflict statement" do
+    post = Ash.create!(Post, %{title: "before"})
+
+    assert %Post{title: "after"} =
+             Post
+             |> Ash.Changeset.for_create(:create, %{id: post.id, title: "after"})
+             |> Ash.Changeset.set_context(capture_repo_queries())
+             |> Ash.create!(upsert?: true, upsert_fields: [:title])
+
+    assert_receive {:repo_query, "INSERT " <> sql}
+    assert sql =~ "ON CONFLICT"
+  end
+
   test "empty upserts" do
     id = Ash.UUID.generate()
 

@@ -586,6 +586,21 @@ defmodule AshPostgres.Test.LoadTest do
     end
   end
 
+  test "limited relationship loads use the destination telemetry event" do
+    author1 = Ash.create!(Author, %{first_name: "one"})
+    author2 = Ash.create!(Author, %{first_name: "two"})
+    post1 = Ash.create!(Post, %{title: "one", author_id: author1.id})
+    post2 = Ash.create!(Post, %{title: "two", author_id: author2.id})
+    posts = Post |> Ash.Query.limit(1) |> Ash.Query.set_context(capture_repo_queries())
+
+    assert [%{posts: [%{id: id1}]}, %{posts: [%{id: id2}]}] =
+             Ash.load!([author1, author2], posts: posts)
+
+    assert [id1, id2] == [post1.id, post2.id]
+    assert_receive {:repo_query, "SELECT " <> sql}
+    assert sql =~ "LATERAL"
+  end
+
   describe "relationship pagination" do
     test "page project tickets with comment counts while hiding other owners' hours" do
       alias AshPostgres.Test.ProjectTickets.{Comment, Project, Ticket}

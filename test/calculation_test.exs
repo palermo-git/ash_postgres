@@ -65,6 +65,15 @@ defmodule AshPostgres.CalculationTest do
              |> Ash.read!()
   end
 
+  test "standalone calculations tag their SQL query" do
+    assert Ash.calculate!(Post, :start_of_day,
+             data_layer?: true,
+             context: capture_repo_queries()
+           ) == Ash.Expr.eval!(expr(start_of_day(now(), "EST")))
+
+    assert_receive {:repo_query, "SELECT " <> _}
+  end
+
   test "start_of_day functions the same as Elixir's start of day" do
     assert Ash.calculate!(Post, :start_of_day, data_layer?: true) ==
              Ash.Expr.eval!(Ash.Expr.expr(start_of_day(now(), "EST")))

@@ -1940,6 +1940,24 @@ defmodule AshPostgres.TemporalTest do
     end
   end
 
+  test "temporal upserts tag the write query" do
+    assert %Subscription{tier: "platinum"} =
+             Subscription
+             |> Ash.Changeset.for_create(:create, %{
+               id: 1,
+               tier: "platinum",
+               tier_id: 10,
+               seats: 9
+             })
+             |> Ash.Changeset.as_of(@mar1)
+             |> Ash.Changeset.set_context(capture_repo_queries())
+             |> Ash.create!(upsert?: true)
+
+    assert_receive {:repo_query, "WITH " <> sql}
+    assert sql =~ "INSERT INTO"
+    refute_received {:repo_query, "SELECT a.attname" <> _}
+  end
+
   describe "writes honor the action timeout" do
     # A checkout deadline can close the connection or cancel the running statement.
     @timeout_error ~r/\(DBConnection\.ConnectionError\)|\(query_canceled\)/

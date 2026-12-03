@@ -9,6 +9,21 @@ defmodule AshPostgres.UpdateTest do
   import ExUnit.CaptureLog
   import Ash.Expr
 
+  test "a filtered atomic no-op update tags its lookup" do
+    post = Ash.create!(Post, %{title: "match"})
+    context = capture_repo_queries()
+
+    assert_raise Ash.Error.Invalid, ~r/stale/, fn ->
+      post
+      |> Ash.Changeset.for_update(:change_nothing_atomic, %{})
+      |> Ash.Changeset.filter(expr(title != "match"))
+      |> Ash.Changeset.set_context(context)
+      |> Ash.update!()
+    end
+
+    assert_receive {:repo_query, "SELECT " <> _}
+  end
+
   test "updating a referenced attribute returns would leave records behind error" do
     post =
       Post

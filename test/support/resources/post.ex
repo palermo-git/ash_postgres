@@ -430,6 +430,16 @@ defmodule AshPostgres.Test.Post do
       change(HasBeforeAction)
     end
 
+    create :create_with_row_repo_options do
+      change(fn changeset, _ ->
+        title = Ash.Changeset.get_attribute(changeset, :title)
+
+        Ash.Changeset.set_context(changeset, %{
+          data_layer: %{repo_opts: [telemetry_options: [title: title]]}
+        })
+      end)
+    end
+
     create :upsert_with_filter do
       upsert?(true)
       upsert_identity(:uniq_if_contains_foo)

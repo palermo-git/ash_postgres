@@ -20,6 +20,28 @@ defmodule AshPostgres.RepoCase do
     end
   end
 
+  def capture_repo_queries(event \\ [:ash_postgres, :test, :repo_opts]) do
+    owner = self()
+    ref = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        ref,
+        event,
+        fn _, _, metadata, _ ->
+          case metadata do
+            %{options: [ref: ^ref], query: query} -> send(owner, {:repo_query, query})
+            _ -> :ok
+          end
+        end,
+        nil
+      )
+
+    ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(ref) end)
+
+    %{data_layer: %{repo_opts: [telemetry_event: event, telemetry_options: [ref: ref]]}}
+  end
+
   setup tags do
     # `AshPostgres.TemporalTestRepo` is only started on PostgreSQL 18+.
     repos =
