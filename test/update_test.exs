@@ -13,9 +13,11 @@ defmodule AshPostgres.UpdateTest do
     post = Ash.create!(Post, %{title: "match"})
     context = capture_repo_queries()
 
+    # `:dont_validate` skips Post's global validation, which would otherwise add an
+    # atomic and turn the no-op into an UPDATE instead of the lookup under test.
     assert_raise Ash.Error.Invalid, ~r/stale/, fn ->
       post
-      |> Ash.Changeset.for_update(:change_nothing_atomic, %{})
+      |> Ash.Changeset.for_update(:dont_validate, %{})
       |> Ash.Changeset.filter(expr(title != "match"))
       |> Ash.Changeset.set_context(context)
       |> Ash.update!()
