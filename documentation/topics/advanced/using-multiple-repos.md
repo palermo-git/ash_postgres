@@ -104,3 +104,10 @@ calling `Enum.random/1` each time. Two further points for a real application:
   ```
 
   Never clear it while a query is being built.
+
+## Per-query Repo options
+
+Set `context.data_layer.repo_opts` on an Ash query or changeset to configure logging and
+telemetry for its resource SQL. AshSql strictly validates the three supported keys
+`:log`, `:telemetry_event`, and `:telemetry_options`. Migrations, schema management,
+catalog queries, and transaction control use their own options.

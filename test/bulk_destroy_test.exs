@@ -10,6 +10,21 @@ defmodule AshPostgres.BulkDestroyTest do
   require Ash.Expr
   require Ash.Query
 
+  test "atomic bulk destroys tag the delete statement" do
+    post = Ash.create!(Post, %{title: "repo opts"})
+
+    assert %Ash.BulkResult{status: :success, records: [%Post{}]} =
+             Post
+             |> Ash.Query.filter(id == ^post.id)
+             |> Ash.bulk_destroy!(:destroy, %{},
+               context: capture_repo_queries(),
+               strategy: :atomic,
+               return_records?: true
+             )
+
+    assert_receive {:repo_query, "DELETE " <> _}
+  end
+
   test "bulk destroys can run with nothing in the table" do
     Ash.bulk_destroy!(Post, :destroy, %{})
   end

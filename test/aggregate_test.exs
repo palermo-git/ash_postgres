@@ -55,6 +55,24 @@ defmodule AshSql.AggregateTest do
     assert "a" in params, "narrow aggregate filter was dropped; SQL: #{sql}"
   end
 
+  test "grouped related aggregates use the read's telemetry event" do
+    author = Ash.create!(Author, %{first_name: "author"})
+    Ash.create!(Post, %{title: "post", score: 3, author_id: author.id})
+
+    assert %{aggregates: %{post_count: 1, total_score: 3}} =
+             Author
+             |> Ash.Query.filter(id == ^author.id)
+             |> Ash.Query.aggregate(:post_count, :count, :posts)
+             |> Ash.Query.aggregate(:total_score, :sum, :posts, field: :score)
+             |> Ash.Query.set_context(capture_repo_queries())
+             |> Ash.read_one!()
+
+    assert_receive {:repo_query, "SELECT " <> sql}
+    assert [_] = :binary.matches(sql, "LATERAL")
+    assert sql =~ "count("
+    assert sql =~ "sum("
+  end
+
   describe "sorted `first` aggregates over to-many relationships" do
     setup do
       post =

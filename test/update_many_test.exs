@@ -15,6 +15,18 @@ defmodule AshPostgres.Test.UpdateManyTest do
     |> Ash.create!()
   end
 
+  test "atomic update_many tags its MERGE statement" do
+    post = create_post(%{title: "before"})
+
+    assert %Ash.BulkResult{status: :success, records: [%Post{title: "after"}]} =
+             Ash.update_many([{post, %{title: "after"}}], Post, :update,
+               context: capture_repo_queries(),
+               return_records?: true
+             )
+
+    assert_receive {:repo_query, "MERGE " <> _}
+  end
+
   test "applies a distinct input to each record in one operation" do
     a = create_post(%{title: "a", score: 1})
     b = create_post(%{title: "b", score: 2})

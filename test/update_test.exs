@@ -9,6 +9,23 @@ defmodule AshPostgres.UpdateTest do
   import ExUnit.CaptureLog
   import Ash.Expr
 
+  test "a filtered atomic no-op update tags its lookup" do
+    post = Ash.create!(Post, %{title: "match"})
+    context = capture_repo_queries()
+
+    # `:dont_validate` skips Post's global validation, which would otherwise add an
+    # atomic and turn the no-op into an UPDATE instead of the lookup under test.
+    assert_raise Ash.Error.Invalid, ~r/stale/, fn ->
+      post
+      |> Ash.Changeset.for_update(:dont_validate, %{})
+      |> Ash.Changeset.filter(expr(title != "match"))
+      |> Ash.Changeset.set_context(context)
+      |> Ash.update!()
+    end
+
+    assert_receive {:repo_query, "SELECT " <> _}
+  end
+
   test "updating a referenced attribute returns would leave records behind error" do
     post =
       Post

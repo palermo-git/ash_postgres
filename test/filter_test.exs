@@ -11,6 +11,45 @@ defmodule AshPostgres.FilterTest do
   require Ash.Query
   import Ash.Expr
 
+  test "reads use the requested telemetry event" do
+    post = Ash.create!(Post, %{title: "repo opts"})
+
+    assert [%{id: id}] =
+             Post
+             |> Ash.Query.set_context(capture_repo_queries())
+             |> Ash.Query.filter(id == ^post.id)
+             |> Ash.read!()
+
+    assert id == post.id
+    assert_receive {:repo_query, "SELECT " <> _}
+  end
+
+  test "reads can suppress the default query event" do
+    post = Ash.create!(Post, %{title: "repo opts"})
+
+    %{data_layer: %{repo_opts: repo_opts}} =
+      capture_repo_queries([:ash_postgres, :test_repo, :query])
+
+    repo_opts = Keyword.delete(repo_opts, :telemetry_event)
+    query = Ash.Query.filter(Post, id == ^post.id)
+
+    assert [%Post{}] =
+             query
+             |> Ash.Query.set_context(%{data_layer: %{repo_opts: repo_opts}})
+             |> Ash.read!()
+
+    assert_receive {:repo_query, "SELECT " <> _}
+
+    assert [%Post{}] =
+             query
+             |> Ash.Query.set_context(%{
+               data_layer: %{repo_opts: Keyword.put(repo_opts, :telemetry_event, false)}
+             })
+             |> Ash.read!()
+
+    refute_received {:repo_query, _}
+  end
+
   describe "with no filter applied" do
     test "with no data" do
       assert [] = Ash.read!(Post)
